@@ -8,6 +8,7 @@ const {
   createSellRequest,
   getSellRequests,
   getPublicUsedConsoleAds,
+  getPublicUsedConsoleAdById,
   updateSellRequest,
   deleteSellRequest,
   getChatConversations,
@@ -19,19 +20,16 @@ const {
 } = require('../controllers/services.controller');
 const { protect } = require('../middlewares/auth.middleware');
 const { authorize } = require('../middlewares/role.middleware');
-const upload = require('../middlewares/upload.middleware');
+const { handleMultipleUploads } = require('../middlewares/upload.middleware');
 
 // Public file/photo upload for repairs and service requests
-router.post('/upload', (req, res, next) => {
-  upload.array('files', 5)(req, res, (err) => {
-    if (err) return next(err);
-    const files = req.files || [];
-    const fileUrls = files.map(f => `/uploads/${f.filename}`);
-    res.json({
-      success: true,
-      fileUrls,
-      fileUrl: fileUrls[0] || null
-    });
+router.post('/upload', handleMultipleUploads('files', 5), (req, res) => {
+  const files = req.files || [];
+  const fileUrls = files.map((f) => f.url || `/uploads/${f.filename}`);
+  res.json({
+    success: true,
+    fileUrls,
+    fileUrl: fileUrls[0] || null
   });
 });
 
@@ -50,6 +48,7 @@ router.route('/repairs/:id')
 // SELL / TRADE-IN & USED CONSOLE ADS SERVICES
 // ==========================================
 router.get('/used-console-ads', getPublicUsedConsoleAds); // Public browsing of active 30-day ads
+router.get('/used-console-ads/:id', getPublicUsedConsoleAdById); // Public detail page for a single active ad
 
 router.route('/sell')
   .post(createSellRequest) // Public customer ad/trade-in submission

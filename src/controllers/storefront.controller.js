@@ -75,7 +75,7 @@ const getHomeData = async (req, res, next) => {
           order: [['createdAt', 'DESC']],
           include: [
             { model: ProductVariation, as: 'variations', where: { isActive: true }, required: false },
-            { model: Media, as: 'media' },
+            { model: Media, as: 'media', order: [['orderIndex', 'ASC'], ['createdAt', 'ASC']] },
             { model: Category, as: 'category', attributes: ['id', 'name', 'slug', 'platform'] },
           ],
         }),
@@ -85,7 +85,7 @@ const getHomeData = async (req, res, next) => {
           order: [['createdAt', 'DESC']],
           include: [
             { model: ProductVariation, as: 'variations', where: { isActive: true }, required: false },
-            { model: Media, as: 'media' },
+            { model: Media, as: 'media', order: [['orderIndex', 'ASC'], ['createdAt', 'ASC']] },
             { model: Category, as: 'category', attributes: ['id', 'name', 'slug', 'platform'] },
           ],
         }),
@@ -95,7 +95,7 @@ const getHomeData = async (req, res, next) => {
           order: [['createdAt', 'DESC']],
           include: [
             { model: ProductVariation, as: 'variations', where: { isActive: true }, required: false },
-            { model: Media, as: 'media' },
+            { model: Media, as: 'media', order: [['orderIndex', 'ASC'], ['createdAt', 'ASC']] },
             { model: Category, as: 'category', attributes: ['id', 'name', 'slug', 'platform'] },
           ],
         }),
@@ -105,7 +105,7 @@ const getHomeData = async (req, res, next) => {
           order: [['createdAt', 'DESC']],
           include: [
             { model: ProductVariation, as: 'variations', where: { isActive: true }, required: false },
-            { model: Media, as: 'media' },
+            { model: Media, as: 'media', order: [['orderIndex', 'ASC'], ['createdAt', 'ASC']] },
             { model: Category, as: 'category', attributes: ['id', 'name', 'slug', 'platform'] },
           ],
         }),
@@ -326,7 +326,7 @@ const getStoreProducts = async (req, res, next) => {
       distinct: true,
       include: [
         { model: ProductVariation, as: 'variations', where: variationWhere, required: false },
-        { model: Media, as: 'media' },
+        { model: Media, as: 'media', order: [['orderIndex', 'ASC'], ['createdAt', 'ASC']] },
         { model: Category, as: 'category', attributes: ['id', 'name', 'slug', 'platform'] },
       ],
     });
@@ -350,7 +350,7 @@ const getStoreProductById = async (req, res, next) => {
       where: { id: req.params.id, status: 'Published' },
       include: [
         { model: ProductVariation, as: 'variations', where: { isActive: true }, required: false },
-        { model: Media, as: 'media' },
+        { model: Media, as: 'media', order: [['orderIndex', 'ASC'], ['createdAt', 'ASC']] },
         { model: Category, as: 'category' },
       ],
     });

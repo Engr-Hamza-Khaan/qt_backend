@@ -64,7 +64,7 @@ const getSearchSuggestions = async (req, res, next) => {
       where: { status: 'Published' },
       include: [
         { model: ProductVariation, as: 'variations', where: { isActive: true }, required: false },
-        { model: Media, as: 'media' },
+        { model: Media, as: 'media', order: [['orderIndex', 'ASC'], ['createdAt', 'ASC']] },
         { model: Category, as: 'category', attributes: ['id', 'name', 'slug', 'platform'] },
       ],
     });

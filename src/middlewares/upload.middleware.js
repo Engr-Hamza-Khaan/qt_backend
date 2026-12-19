@@ -1,24 +1,15 @@
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
-
-const uploadDir = path.join(__dirname, '../../public/uploads');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
+const {
+  uploadDir,
+  generateFilename,
+  saveMediaFile,
+} = require('../utils/mediaStorage');
 
 const allowedExtensions = /\.(jpeg|jpg|png|gif|webp|bmp|svg|heic|heif|mp4|mov|avi|mkv|webm)$/i;
 
-const storage = multer.diskStorage({
-  destination(req, file, cb) {
-    cb(null, uploadDir);
-  },
-  filename(req, file, cb) {
-    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    const ext = path.extname(file.originalname).toLowerCase() || '.jpg';
-    cb(null, `file-${uniqueSuffix}${ext}`);
-  },
-});
+// Use memoryStorage so uploads work reliably on ephemeral/read-only hosts (e.g. Render).
+// Every uploaded file is persisted to Redis (source of truth) and cached to local disk.
+const storage = multer.memoryStorage();
 
 const fileFilter = (req, file, cb) => {
   const hasAllowedExtension = allowedExtensions.test(file.originalname);
@@ -39,13 +30,50 @@ const upload = multer({
   fileFilter,
 });
 
+const persistFile = async (file) => {
+  const filename = generateFilename(file.originalname);
+  const saved = await saveMediaFile({
+    filename,
+    buffer: file.buffer,
+    mimeType: file.mimetype,
+    originalName: file.originalname,
+  });
+  file.filename = saved.filename;
+  file.url = saved.url;
+  file.mimetype = saved.mimeType;
+  return saved;
+};
+
 const handleUpload = (fieldName = 'file') => (req, res, next) => {
-  upload.single(fieldName)(req, res, (err) => {
+  upload.single(fieldName)(req, res, async (err) => {
     if (err) return next(err);
-    next();
+    if (!req.file) return next();
+    try {
+      await persistFile(req.file);
+      next();
+    } catch (saveErr) {
+      next(saveErr);
+    }
+  });
+};
+
+const handleMultipleUploads = (fieldName = 'files', maxCount = 5) => (req, res, next) => {
+  upload.array(fieldName, maxCount)(req, res, async (err) => {
+    if (err) return next(err);
+    if (!req.files || req.files.length === 0) return next();
+    try {
+      for (const file of req.files) {
+        await persistFile(file);
+      }
+      next();
+    } catch (saveErr) {
+      next(saveErr);
+    }
   });
 };
 
 module.exports = upload;
 module.exports.handleUpload = handleUpload;
+module.exports.handleMultipleUploads = handleMultipleUploads;
+module.exports.persistFile = persistFile;
 module.exports.uploadDir = uploadDir;

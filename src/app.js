@@ -6,6 +6,7 @@ const swaggerUi = require('swagger-ui-express');
 const swaggerSpec = require('./swagger/swagger.config');
 const routes = require('./routes');
 const { errorHandler } = require('./middlewares/error.middleware');
+const { getMediaFile } = require('./utils/mediaStorage');
 
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
@@ -59,16 +60,30 @@ if (process.env.NODE_ENV === 'development') {
   app.use(morgan('dev'));
 }
 
-// Serve uploaded static files
-app.use(
-  '/uploads',
-  (req, res, next) => {
+// Serve uploaded files: check local disk cache first, then fall back to persistent Redis storage.
+// This prevents uploaded images from disappearing after server restarts/redeploys (e.g. Render).
+app.get('/uploads/:filename', async (req, res, next) => {
+  try {
+    const file = await getMediaFile(req.params.filename);
+    if (!file) {
+      return res.status(404).json({ success: false, message: 'Media file not found' });
+    }
+
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    next();
-  },
-  express.static(path.join(__dirname, '../public/uploads'))
-);
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+    if (file.localPath) {
+      return res.sendFile(file.localPath);
+    }
+
+    res.setHeader('Content-Length', String(file.size));
+    return res.end(file.buffer);
+  } catch (err) {
+    return next(err);
+  }
+});
 
 // Swagger UI Route
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));

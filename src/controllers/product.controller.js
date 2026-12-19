@@ -1,7 +1,5 @@
 const { Op } = require('../orm');
-const fs = require('fs');
-const path = require('path');
-const { uploadDir } = require('../middlewares/upload.middleware');
+const { deleteMediaFile } = require('../utils/mediaStorage');
 const { sequelize, Product, ProductVariation, Category, Media, InventoryMovement, VendorProfile, VendorStock, OrderItem } = require('../models');
 
 // Helper to generate SKU: "QT-PLAT-COND-ID-RAND"
@@ -271,7 +269,17 @@ const deleteProduct = async (req, res, next) => {
       });
     }
 
+    const productMedia = await Media.findAll({ where: { productId: id }, attributes: ['id', 'url'] });
     await product.destroy();
+
+    // Clean up unshared media blobs from Redis & local disk cache
+    for (const m of productMedia) {
+      const remainingRefs = await Media.count({ where: { url: m.url } });
+      if (remainingRefs === 0) {
+        await deleteMediaFile(m.url);
+      }
+    }
+
     res.json({ success: true, message: 'Product deleted successfully' });
   } catch (error) {
     next(error);
@@ -810,10 +818,14 @@ const uploadProductMedia = async (req, res, next) => {
     const { type, isFeatured, orderIndex } = req.body;
 
     const product = await Product.findByPk(productId);
-    if (!product) return res.status(404).json({ success: false, message: 'Product not found' });
+    if (!product) {
+      if (req.file?.url) await deleteMediaFile(req.file.url);
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
 
     // Vendor restrictions
     if (req.user.role === 'Vendor' && product.vendorId !== req.user.vendorProfile.id) {
+      if (req.file?.url) await deleteMediaFile(req.file.url);
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
@@ -821,8 +833,8 @@ const uploadProductMedia = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'No media file uploaded' });
     }
 
-    // Local static path
-    const fileUrl = `/uploads/${req.file.filename}`;
+    // Persistent relative path (file is stored in Redis + cached on local disk by upload middleware)
+    const fileUrl = req.file.url || `/uploads/${req.file.filename}`;
 
     // If setting featured, turn off other featured images for this product
     const existingMediaCount = await Media.count({ where: { productId } });
@@ -860,14 +872,33 @@ const deleteMedia = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
-    // Delete file from local filesystem
-    const filename = path.basename(media.url);
-    const localFilePath = path.join(uploadDir, filename);
-    if (fs.existsSync(localFilePath)) {
-      fs.unlinkSync(localFilePath);
-    }
+    const { productId, url: deletedUrl, isFeatured: wasFeatured } = media;
+
+    // Clear stale variation imageUrl references pointing to the deleted file
+    await ProductVariation.update(
+      { imageUrl: null },
+      { where: { imageUrl: deletedUrl } }
+    );
 
     await media.destroy();
+
+    // Delete file from Redis & local disk cache only if no other Media record (e.g. duplicate product) uses it
+    const otherRefs = await Media.count({ where: { url: deletedUrl } });
+    if (otherRefs === 0) {
+      await deleteMediaFile(deletedUrl);
+    }
+
+    // If the deleted image was featured, promote the first remaining media item
+    if (wasFeatured) {
+      const nextMedia = await Media.findOne({
+        where: { productId },
+        order: [['orderIndex', 'ASC'], ['createdAt', 'ASC']]
+      });
+      if (nextMedia) {
+        await nextMedia.update({ isFeatured: true });
+      }
+    }
+
     res.json({ success: true, message: 'Media deleted successfully' });
   } catch (error) {
     next(error);

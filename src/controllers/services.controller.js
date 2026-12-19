@@ -317,6 +317,45 @@ const getPublicUsedConsoleAds = async (req, res, next) => {
   }
 };
 
+// Public endpoint for storefront buyers to view a single active Used Console ad
+const getPublicUsedConsoleAdById = async (req, res, next) => {
+  try {
+    const now = new Date();
+    const { id } = req.params;
+
+    const ad = await SellRequest.findOne({
+      where: {
+        id,
+        adStatus: 'Active',
+        expiresAt: { [Op.gt]: now }
+      },
+      attributes: [
+        'id', 'listingType', 'productName', 'platform', 'brand', 'variant', 'modelNumber',
+        'storage', 'color', 'edition', 'placement', 'condition', 'accessoriesIncluded',
+        'price', 'description', 'mediaUrls', 'embedMedia', 'tags', 'expiresAt', 'createdAt'
+      ]
+    });
+
+    if (!ad) {
+      return res.status(404).json({ success: false, message: 'Used console listing not found or expired' });
+    }
+
+    const plain = ad.toJSON ? ad.toJSON() : ad;
+    const daysRemaining = Math.max(0, Math.ceil((new Date(plain.expiresAt) - now) / (1000 * 60 * 60 * 24)));
+
+    res.json({
+      success: true,
+      data: {
+        ...plain,
+        daysRemaining,
+        isExpired: false
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 const updateSellRequest = async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -556,6 +595,7 @@ module.exports = {
   createSellRequest,
   getSellRequests,
   getPublicUsedConsoleAds,
+  getPublicUsedConsoleAdById,
   updateSellRequest,
   deleteSellRequest,
 

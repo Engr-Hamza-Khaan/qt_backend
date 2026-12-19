@@ -155,6 +155,13 @@ const getHomeData = async (req, res, next) => {
                   ? landingPageSetting.value.hero.sliderConfig.slides
                   : DEFAULT_LANDING_PAGE.hero.sliderConfig.slides,
               },
+              imageSliderConfig: {
+                ...DEFAULT_LANDING_PAGE.hero.imageSliderConfig,
+                ...(landingPageSetting?.value?.hero?.imageSliderConfig || {}),
+                slides: (Array.isArray(landingPageSetting?.value?.hero?.imageSliderConfig?.slides) && landingPageSetting.value.hero.imageSliderConfig.slides.length > 0)
+                  ? landingPageSetting.value.hero.imageSliderConfig.slides
+                  : DEFAULT_LANDING_PAGE.hero.imageSliderConfig.slides,
+              },
             },
             productHeadings: {
               ...DEFAULT_LANDING_PAGE.productHeadings,

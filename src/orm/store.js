@@ -89,6 +89,7 @@ const getRedis = () => {
     client = new Redis(url, {
       maxRetriesPerRequest: 3,
       enableReadyCheck: false,
+      keepAlive: 10000, // Keep TLS socket warm to avoid ~6s reconnect penalties
       tls: url.startsWith('rediss://') ? {} : undefined,
     });
     client.on('error', (err) => console.error('[redis] connection error:', err.message));
@@ -97,37 +98,90 @@ const getRedis = () => {
   return client;
 };
 
-// In-process cache: table -> { ver, checkedAt, rows: Map<id, raw>, vers: Map<id, number> }
-// Reads within CACHE_TTL_MS reuse the cached table without touching Redis (this keeps the number of
-// Redis commands low, which matters on metered hosts such as Upstash/Vercel). Writes made by this
-// process invalidate the cache immediately; writes from other instances are picked up within the TTL.
-// Correctness of writes never depends on the cache: the Lua commit checks real row versions.
-const CACHE_TTL_MS = Number(process.env.REDIS_CACHE_TTL_MS ?? 1500);
+// In-process cache with single-flight deduplication + stale-while-revalidate (SWR).
+// Remote Redis (e.g. Upstash over TLS) has high per-command RTT (~1s in some regions), so:
+//   - Cached tables are served from RAM instantly (0 ms).
+//   - When older than CACHE_TTL_MS, a single background refresh checks qt:ver and reloads only if changed.
+//   - Concurrent cold reads for the same table share a single in-flight Promise (no duplicate HGETALLs).
+//   - Writes made by this process invalidate the table immediately so local changes show up right away.
+//   - Write correctness NEVER depends on the cache: commitOps checks real row versions in Lua.
+const CACHE_TTL_MS = Number(process.env.REDIS_CACHE_TTL_MS ?? 60000);
 const cache = new Map();
+const inFlight = new Map();
+
+const fetchTableFromRedis = (table) => {
+  if (inFlight.has(table)) return inFlight.get(table);
+
+  const p = (async () => {
+    const r = getRedis();
+    const cached = cache.get(table);
+
+    // If we already have a cached snapshot and TTL > 0, check the table version first.
+    if (cached && CACHE_TTL_MS > 0) {
+      const ver = String((await r.hget(VER_KEY, table)) || '0');
+      if (cached.ver === ver) {
+        cached.checkedAt = Date.now();
+        return cached;
+      }
+      const [data, vers] = await Promise.all([
+        r.hgetall(tableKey(table)),
+        r.hgetall(versionKey(table)),
+      ]);
+      const rows = new Map();
+      const versions = new Map();
+      for (const [id, json] of Object.entries(data || {})) {
+        rows.set(id, JSON.parse(json));
+        versions.set(id, parseInt((vers || {})[id] || '1', 10));
+      }
+      const entry = { ver, checkedAt: Date.now(), rows, vers: versions };
+      cache.set(table, entry);
+      return entry;
+    }
+
+    // Cold miss (or TTL=0): fetch ver + data + versions in parallel (1 RTT instead of 2).
+    const [verRaw, data, vers] = await Promise.all([
+      r.hget(VER_KEY, table),
+      r.hgetall(tableKey(table)),
+      r.hgetall(versionKey(table)),
+    ]);
+    const ver = String(verRaw || '0');
+    const rows = new Map();
+    const versions = new Map();
+    for (const [id, json] of Object.entries(data || {})) {
+      rows.set(id, JSON.parse(json));
+      versions.set(id, parseInt((vers || {})[id] || '1', 10));
+    }
+    const entry = { ver, checkedAt: Date.now(), rows, vers: versions };
+    cache.set(table, entry);
+    return entry;
+  })().finally(() => {
+    inFlight.delete(table);
+  });
+
+  inFlight.set(table, p);
+  return p;
+};
 
 const loadTable = async (table) => {
-  const r = getRedis();
   const now = Date.now();
   const cached = cache.get(table);
-  if (cached && now - cached.checkedAt < CACHE_TTL_MS) return cached;
 
-  const ver = String((await r.hget(VER_KEY, table)) || '0');
-  const hit = cache.get(table);
-  if (hit && hit.ver === ver) {
-    hit.checkedAt = now;
-    return hit;
+  if (CACHE_TTL_MS > 0 && cached) {
+    if (now - cached.checkedAt >= CACHE_TTL_MS && !inFlight.has(table)) {
+      // Stale-while-revalidate: serve RAM instantly and refresh in background.
+      fetchTableFromRedis(table).catch((err) => {
+        console.warn(`[redis] background refresh failed for ${table}:`, err.message);
+      });
+    }
+    return cached;
   }
 
-  const [data, vers] = await Promise.all([r.hgetall(tableKey(table)), r.hgetall(versionKey(table))]);
-  const rows = new Map();
-  const versions = new Map();
-  for (const [id, json] of Object.entries(data || {})) {
-    rows.set(id, JSON.parse(json));
-    versions.set(id, parseInt((vers || {})[id] || '1', 10));
-  }
-  const entry = { ver, checkedAt: now, rows, vers: versions };
-  cache.set(table, entry);
-  return entry;
+  return fetchTableFromRedis(table);
+};
+
+// Pre-warm a list of tables concurrently (e.g. on server startup).
+const warmTables = async (tables = []) => {
+  await Promise.allSettled(tables.map((t) => fetchTableFromRedis(t)));
 };
 
 const makeError = (name, message, extra = {}) => {
@@ -149,12 +203,18 @@ const commitOps = async (ops) => {
     op.ud.forEach(([k, v]) => args.push(k, v));
   }
   const res = await getRedis().qtCommit(...args);
+  // Invalidate modified tables so this process sees fresh data immediately.
+  const touched = [...new Set(ops.map((op) => op.t))];
   if (res === 'OK') {
-    ops.forEach((op) => cache.delete(op.t)); // this process re-reads fresh data on the next query
+    touched.forEach((t) => cache.delete(t));
+    // Re-warm touched tables in the background right away (when caching is enabled).
+    if (CACHE_TTL_MS > 0) {
+      warmTables(touched).catch(() => {});
+    }
     return;
   }
+  touched.forEach((t) => cache.delete(t)); // our view was stale: force a fresh read before any retry
   const [kind, table, what] = String(res).split('|');
-  ops.forEach((op) => cache.delete(op.t)); // our view was stale: force a fresh read before any retry
   if (kind === 'U') {
     throw makeError('SequelizeUniqueConstraintError', `${what} must be unique`, {
       errors: [{ message: `${what} must be unique`, path: what, type: 'unique violation' }],
@@ -167,11 +227,26 @@ const commitOps = async (ops) => {
   );
 };
 
-const clearCache = () => cache.clear();
+const clearCache = () => {
+  cache.clear();
+  inFlight.clear();
+};
 
 const ping = async () => {
   await getRedis().ping();
   return true;
 };
 
-module.exports = { getRedis, loadTable, commitOps, clearCache, ping, makeError, tableKey, versionKey, PREFIX, VER_KEY };
+module.exports = {
+  getRedis,
+  loadTable,
+  warmTables,
+  commitOps,
+  clearCache,
+  ping,
+  makeError,
+  tableKey,
+  versionKey,
+  PREFIX,
+  VER_KEY,
+};

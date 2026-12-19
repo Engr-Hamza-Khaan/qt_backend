@@ -452,7 +452,21 @@ const DEFAULT_LANDING_PAGE = {
       },
     ],
     useStandardSlider: false,
+    useImageSlider: false,
+    imageSliderConfig: {
+      autoplayInterval: 5000,
+      slides: [
+        {
+          id: 'img-slide-1',
+          webImage: '/home_banner.png',
+          mobileImage: '/home_banner.png',
+          alt: 'Quickturn Gaming Banner',
+          link: '/shop',
+        },
+      ],
+    },
     sliderConfig: {
+      type: 'standard',
       autoplay: true,
       autoplayInterval: 5000,
       showArrows: true,
@@ -586,6 +600,13 @@ const getLandingPageSetting = async (req, res, next) => {
           slides: (Array.isArray(setting.value?.hero?.sliderConfig?.slides) && setting.value.hero.sliderConfig.slides.length > 0)
             ? setting.value.hero.sliderConfig.slides
             : DEFAULT_LANDING_PAGE.hero.sliderConfig.slides,
+        },
+        imageSliderConfig: {
+          ...DEFAULT_LANDING_PAGE.hero.imageSliderConfig,
+          ...(setting.value?.hero?.imageSliderConfig || {}),
+          slides: (Array.isArray(setting.value?.hero?.imageSliderConfig?.slides) && setting.value.hero.imageSliderConfig.slides.length > 0)
+            ? setting.value.hero.imageSliderConfig.slides
+            : DEFAULT_LANDING_PAGE.hero.imageSliderConfig.slides,
         },
       },
       productHeadings: {

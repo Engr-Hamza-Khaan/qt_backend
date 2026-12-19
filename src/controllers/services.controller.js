@@ -20,8 +20,12 @@ const createRepairRequest = async (req, res, next) => {
       priority,
       description,
       mediaUrls,
-      estimatedCost
+      estimatedCost,
+      repairingCost
     } = req.body;
+
+    const est = estimatedCost ? parseFloat(estimatedCost) : 0;
+    const rep = repairingCost ? parseFloat(repairingCost) : 0;
 
     const request = await RepairRequest.create({
       customerName,
@@ -36,7 +40,9 @@ const createRepairRequest = async (req, res, next) => {
       priority: priority || 'Normal',
       description,
       mediaUrls: Array.isArray(mediaUrls) ? mediaUrls : (mediaUrls ? [mediaUrls] : []),
-      estimatedCost: estimatedCost ? parseFloat(estimatedCost) : 0
+      estimatedCost: est,
+      repairingCost: rep,
+      profit: parseFloat((est - rep).toFixed(2))
     });
 
     res.status(201).json({ success: true, data: request });
@@ -76,7 +82,20 @@ const updateRepairRequest = async (req, res, next) => {
     const request = await RepairRequest.findByPk(id);
     if (!request) return res.status(404).json({ success: false, message: 'Repair request not found' });
 
-    await request.update(req.body);
+    const updateData = { ...req.body };
+    if (updateData.estimatedCost !== undefined || updateData.repairingCost !== undefined) {
+      const est = updateData.estimatedCost !== undefined
+        ? (parseFloat(updateData.estimatedCost) || 0)
+        : (parseFloat(request.estimatedCost) || 0);
+      const rep = updateData.repairingCost !== undefined
+        ? (parseFloat(updateData.repairingCost) || 0)
+        : (parseFloat(request.repairingCost) || 0);
+      updateData.estimatedCost = est;
+      updateData.repairingCost = rep;
+      updateData.profit = parseFloat((est - rep).toFixed(2));
+    }
+
+    await request.update(updateData);
     res.json({ success: true, data: request });
   } catch (error) {
     next(error);
@@ -168,7 +187,7 @@ const createSellRequest = async (req, res, next) => {
       keywords: Array.isArray(keywords) ? keywords : (typeof keywords === 'string' ? keywords.split(',').map(k => k.trim()).filter(Boolean) : []),
       aliases: Array.isArray(aliases) ? aliases : (typeof aliases === 'string' ? aliases.split(',').map(a => a.trim()).filter(Boolean) : []),
       expiresAt,
-      adStatus: 'Active',
+      adStatus: 'Disabled',
       isAutoDisabled: false,
       status: 'Pending'
     });
@@ -178,7 +197,7 @@ const createSellRequest = async (req, res, next) => {
 
     res.status(201).json({
       success: true,
-      message: 'Used console ad published successfully for 30 days.',
+      message: 'Your used console ad has been submitted and is pending admin approval.',
       data: {
         ...plain,
         daysRemaining,
@@ -267,6 +286,7 @@ const getPublicUsedConsoleAds = async (req, res, next) => {
 
     const { platform, brand, search } = req.query;
     const where = {
+      status: 'Approved',
       adStatus: 'Active',
       expiresAt: { [Op.gt]: now }
     };
@@ -326,6 +346,7 @@ const getPublicUsedConsoleAdById = async (req, res, next) => {
     const ad = await SellRequest.findOne({
       where: {
         id,
+        status: 'Approved',
         adStatus: 'Active',
         expiresAt: { [Op.gt]: now }
       },
@@ -363,6 +384,22 @@ const updateSellRequest = async (req, res, next) => {
     if (!request) return res.status(404).json({ success: false, message: 'Sell request not found' });
 
     const updateData = { ...req.body };
+
+    // Keep adStatus in sync with Admin approval status
+    if (updateData.status === 'Approved' && request.status !== 'Approved') {
+      const now = new Date();
+      if (!updateData.adStatus) {
+        updateData.adStatus = 'Active';
+      }
+      updateData.isAutoDisabled = false;
+      if (!request.expiresAt || new Date(request.expiresAt) < now) {
+        updateData.expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+      }
+    } else if (updateData.status === 'Rejected' || updateData.status === 'Pending') {
+      if (!updateData.adStatus) {
+        updateData.adStatus = 'Disabled';
+      }
+    }
 
     // Action: Extend ad duration by 30 days
     if (req.body.action === 'extend_30_days') {

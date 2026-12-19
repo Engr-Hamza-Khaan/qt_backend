@@ -448,6 +448,9 @@ const isRequired = (inc) => (inc.required !== undefined ? inc.required : Boolean
 
 // Attaches associated rows to `items` ([{ raw, v, inc }]) and applies required filtering.
 const loadIncludes = async (Model, items, includes, opts) => {
+  // Pre-load all distinct target tables for this level in parallel (huge speedup over sequential RTTs).
+  await Promise.all(includes.map((inc) => getView(inc.assoc.target, opts)));
+
   let current = items;
   for (const inc of includes) {
     const { assoc } = inc;

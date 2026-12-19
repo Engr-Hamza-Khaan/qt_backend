@@ -66,6 +66,18 @@ const RepairRequest = sequelize.define('RepairRequest', {
     defaultValue: 0,
     comment: 'Estimated or quoted repair cost'
   },
+  repairingCost: {
+    type: DataTypes.DECIMAL(10, 2),
+    allowNull: true,
+    defaultValue: 0,
+    comment: 'Actual repairing / parts & labor cost'
+  },
+  profit: {
+    type: DataTypes.DECIMAL(10, 2),
+    allowNull: true,
+    defaultValue: 0,
+    comment: 'Auto-calculated profit (estimatedCost - repairingCost)'
+  },
   description: {
     type: DataTypes.TEXT,
     allowNull: false

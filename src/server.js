@@ -26,6 +26,20 @@ const startServer = async () => {
     await sequelize.authenticate();
     console.log('Redis connection has been established successfully.');
 
+    // Pre-warm core storefront & admin tables in parallel so initial requests hit RAM immediately
+    const { warmTables } = require('./orm/store');
+    warmTables([
+      'products',
+      'product_variations',
+      'medias',
+      'categories',
+      'website_settings',
+      'sell_requests',
+      'search_terms',
+    ]).then(() => {
+      console.log('Redis cache pre-warmed for core tables.');
+    }).catch(() => {});
+
     // Auto-seed database if empty
     const userCount = await User.count();
     if (userCount === 0) {

@@ -832,10 +832,8 @@ const getVendorUsedConsoles = async (req, res, next) => {
       where.vendorId = vendorId;
     } else if (filterVendorId) {
       where.vendorId = filterVendorId;
-    } else {
-      // Admin / Super Admin / Staff sees all vendor listings
-      where.sellerType = 'Vendor';
     }
+    // Admin / Super Admin / Staff sees ALL used console listings (both Vendor and Customer submissions)
 
     // Auto-disable expired ads
     await SellRequest.update(
@@ -985,9 +983,9 @@ const createVendorUsedConsoleAd = async (req, res, next) => {
       keywords: Array.isArray(keywords) ? keywords : (typeof keywords === 'string' ? keywords.split(',').map(k => k.trim()).filter(Boolean) : []),
       aliases: Array.isArray(aliases) ? aliases : (typeof aliases === 'string' ? aliases.split(',').map(a => a.trim()).filter(Boolean) : []),
       expiresAt,
-      adStatus: 'Active',
+      adStatus: isVendorRole ? 'Disabled' : 'Active',
       isAutoDisabled: false,
-      status: 'Approved' // Vendor ads are verified & pre-approved
+      status: isVendorRole ? 'Pending' : 'Approved'
     });
 
     const plain = ad.toJSON ? ad.toJSON() : ad;
@@ -995,7 +993,9 @@ const createVendorUsedConsoleAd = async (req, res, next) => {
 
     res.status(201).json({
       success: true,
-      message: 'Used console ad published successfully for 30 days!',
+      message: isVendorRole
+        ? 'Used console ad submitted and is pending admin approval.'
+        : 'Used console ad published successfully for 30 days!',
       data: {
         ...plain,
         daysRemaining,
@@ -1031,6 +1031,45 @@ const updateVendorUsedConsoleAd = async (req, res, next) => {
     }
 
     const updateData = { ...req.body };
+
+    // Only Admin / Super Admin / Staff can approve or reject ads
+    if (isVendorRole) {
+      delete updateData.status;
+      if (req.body.action === 'approve' || req.body.action === 'reject') {
+        return res.status(403).json({ success: false, message: 'Only admins can approve or reject ads' });
+      }
+    }
+
+    // Action: Approve ad (makes it live for 30 days)
+    if (req.body.action === 'approve') {
+      const now = new Date();
+      updateData.status = 'Approved';
+      updateData.adStatus = 'Active';
+      updateData.isAutoDisabled = false;
+      if (!ad.expiresAt || new Date(ad.expiresAt) < now) {
+        updateData.expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+      }
+      delete updateData.action;
+    }
+
+    // Action: Reject ad (keeps it off storefront)
+    if (req.body.action === 'reject') {
+      updateData.status = 'Rejected';
+      updateData.adStatus = 'Disabled';
+      delete updateData.action;
+    }
+
+    // Keep adStatus synced when status is edited directly
+    if (!isVendorRole && updateData.status === 'Approved' && ad.status !== 'Approved' && !updateData.adStatus) {
+      const now = new Date();
+      updateData.adStatus = 'Active';
+      updateData.isAutoDisabled = false;
+      if (!ad.expiresAt || new Date(ad.expiresAt) < now) {
+        updateData.expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+      }
+    } else if (!isVendorRole && (updateData.status === 'Rejected' || updateData.status === 'Pending') && !updateData.adStatus) {
+      updateData.adStatus = 'Disabled';
+    }
 
     // Action: Extend ad duration by 30 days
     if (req.body.action === 'extend_30_days') {

@@ -77,11 +77,31 @@ const getVendorById = async (req, res, next) => {
 
 // @desc    Create a new vendor/supplier (Admin)
 // @route   POST /api/vendors
+const clampAdLimit = (value) => {
+  const num = parseInt(value, 10);
+  if (Number.isNaN(num)) return 3;
+  return Math.min(5, Math.max(1, num));
+};
+
+const getVendorActiveAdCount = async (vendorId, excludeAdId = null) => {
+  const now = new Date();
+  const where = {
+    vendorId,
+    listingType: 'Used Console Ad',
+    adStatus: 'Active',
+    expiresAt: { [Op.gt]: now }
+  };
+  if (excludeAdId) {
+    where.id = { [Op.ne]: excludeAdId };
+  }
+  return SellRequest.count({ where });
+};
+
 // @access  Private (Admin/Super Admin)
 const createVendor = async (req, res, next) => {
   const transaction = await sequelize.transaction();
   try {
-    const { name, email, password, phoneNumber, companyName, contactPerson, address, status } = req.body;
+    const { name, email, password, phoneNumber, companyName, contactPerson, address, status, maxActiveAds } = req.body;
 
     if (!name || !email || !password || !companyName) {
       return res.status(400).json({
@@ -111,7 +131,8 @@ const createVendor = async (req, res, next) => {
       email,
       phone: phoneNumber || null,
       address: address || null,
-      status: status || 'Active'
+      status: status || 'Active',
+      maxActiveAds: maxActiveAds !== undefined ? clampAdLimit(maxActiveAds) : 3
     }, { transaction });
 
     await transaction.commit();
@@ -137,7 +158,7 @@ const updateVendor = async (req, res, next) => {
   const transaction = await sequelize.transaction();
   try {
     const { id } = req.params;
-    const { companyName, contactPerson, email, phone, address, status, name, phoneNumber, isActive, password } = req.body;
+    const { companyName, contactPerson, email, phone, address, status, maxActiveAds, name, phoneNumber, isActive, password } = req.body;
 
     const vendor = await VendorProfile.findByPk(id, {
       include: [{ model: User, as: 'user' }],
@@ -152,6 +173,7 @@ const updateVendor = async (req, res, next) => {
     if (phone !== undefined) vendorUpdates.phone = phone;
     if (address !== undefined) vendorUpdates.address = address;
     if (status !== undefined) vendorUpdates.status = status;
+    if (maxActiveAds !== undefined) vendorUpdates.maxActiveAds = clampAdLimit(maxActiveAds);
 
     if (Object.keys(vendorUpdates).length > 0) {
       await vendor.update(vendorUpdates, { transaction });
@@ -408,11 +430,6 @@ const getVendorDashboard = async (req, res, next) => {
               as: 'variation',
               include: [{ model: Product, as: 'product', attributes: ['title'] }]
             }]
-          },
-          {
-            model: User,
-            as: 'customer',
-            attributes: ['id', 'name', 'email']
           }
         ]
       }),
@@ -486,7 +503,6 @@ const getVendorDashboard = async (req, res, next) => {
         orderStatus: order.orderStatus,
         paymentStatus: order.paymentStatus,
         createdAt: order.createdAt,
-        customer: order.customer,
         vendorSubtotal,
         itemCount: vendorItems.length,
         items: vendorItems.map((item) => ({
@@ -826,7 +842,9 @@ const getVendorUsedConsoles = async (req, res, next) => {
     const now = new Date();
 
     const { status, adStatus, search, vendorId: filterVendorId } = req.query;
-    const where = {};
+    const where = {
+      listingType: 'Used Console Ad'
+    };
 
     if (isVendorRole) {
       where.vendorId = vendorId;
@@ -890,9 +908,22 @@ const getVendorUsedConsoles = async (req, res, next) => {
       sold: decorated.filter(a => a.adStatus === 'Sold').length
     };
 
+    let adLimit = null;
+    if (isVendorRole && vendorId) {
+      const vp = await VendorProfile.findByPk(vendorId, { attributes: ['maxActiveAds'] });
+      const maxAds = clampAdLimit(vp?.maxActiveAds);
+      const liveUsed = await getVendorActiveAdCount(vendorId);
+      adLimit = {
+        max: maxAds,
+        used: liveUsed,
+        remaining: Math.max(0, maxAds - liveUsed)
+      };
+    }
+
     res.json({
       success: true,
       counts,
+      adLimit,
       count: decorated.length,
       data: decorated
     });
@@ -911,6 +942,19 @@ const createVendorUsedConsoleAd = async (req, res, next) => {
 
     if (isVendorRole && !vendorProfile) {
       return res.status(403).json({ success: false, message: 'Vendor profile not found for user' });
+    }
+
+    // Enforce per-vendor live ad limit (1 to 5, default 3)
+    if (isVendorRole) {
+      const freshProfile = await VendorProfile.findByPk(vendorProfile.id, { attributes: ['maxActiveAds'] });
+      const maxAds = clampAdLimit(freshProfile?.maxActiveAds ?? vendorProfile.maxActiveAds);
+      const liveCount = await getVendorActiveAdCount(vendorProfile.id);
+      if (liveCount >= maxAds) {
+        return res.status(400).json({
+          success: false,
+          message: `Live ad limit reached (${liveCount}/${maxAds}). Please pause, expire, or delete an active ad before posting a new one.`
+        });
+      }
     }
 
     const {
@@ -976,7 +1020,7 @@ const createVendorUsedConsoleAd = async (req, res, next) => {
       condition: condition || 'Used - Like New',
       accessoriesIncluded: accessoriesIncluded || null,
       price: price ? parseFloat(price) : null,
-      description: description || `${finalProductName} in ${condition || 'used'} condition posted by verified supplier ${vendorCompany}.`,
+      description: description || `${finalProductName} in ${condition || 'used'} condition.`,
       mediaUrls: Array.isArray(mediaUrls) ? mediaUrls : [],
       embedMedia: embedMedia ? embedMedia.trim() : null,
       tags: Array.isArray(tags) ? tags : (typeof tags === 'string' ? tags.split(',').map(t => t.trim()).filter(Boolean) : []),
@@ -1071,8 +1115,19 @@ const updateVendorUsedConsoleAd = async (req, res, next) => {
       updateData.adStatus = 'Disabled';
     }
 
-    // Action: Extend ad duration by 30 days
+    // Action: Extend / reactivate ad duration by 30 days
     if (req.body.action === 'extend_30_days') {
+      if (isVendorRole) {
+        const freshProfile = await VendorProfile.findByPk(ad.vendorId, { attributes: ['maxActiveAds'] });
+        const maxAds = clampAdLimit(freshProfile?.maxActiveAds);
+        const otherLive = await getVendorActiveAdCount(ad.vendorId, ad.id);
+        if (ad.adStatus !== 'Active' && otherLive >= maxAds) {
+          return res.status(400).json({
+            success: false,
+            message: `Cannot reactivate ad: live ad limit reached (${otherLive}/${maxAds}). Pause or delete an active ad first.`
+          });
+        }
+      }
       const now = new Date();
       updateData.expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
       updateData.adStatus = 'Active';
@@ -1085,6 +1140,17 @@ const updateVendorUsedConsoleAd = async (req, res, next) => {
       if (ad.adStatus === 'Active') {
         updateData.adStatus = 'Disabled';
       } else {
+        if (isVendorRole) {
+          const freshProfile = await VendorProfile.findByPk(ad.vendorId, { attributes: ['maxActiveAds'] });
+          const maxAds = clampAdLimit(freshProfile?.maxActiveAds);
+          const otherLive = await getVendorActiveAdCount(ad.vendorId, ad.id);
+          if (otherLive >= maxAds) {
+            return res.status(400).json({
+              success: false,
+              message: `Cannot reactivate ad: live ad limit reached (${otherLive}/${maxAds}). Pause or delete an active ad first.`
+            });
+          }
+        }
         const now = new Date();
         updateData.adStatus = 'Active';
         updateData.isAutoDisabled = false;

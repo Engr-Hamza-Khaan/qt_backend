@@ -124,6 +124,13 @@ const seedDatabase = async () => {
       description: '3D printed custom game figures and models'
     });
 
+    await Category.create({
+      name: 'Gift Card',
+      slug: 'gift-cards',
+      platform: 'Digital',
+      description: 'PlayStation, Xbox, Nintendo, and Roblox gift cards'
+    });
+
     console.log('-> Categories seeded');
 
     // 4. Seed Products & Variations

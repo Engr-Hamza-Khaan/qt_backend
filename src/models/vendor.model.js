@@ -57,6 +57,16 @@ const VendorProfile = sequelize.define('VendorProfile', {
     type: DataTypes.ENUM('Active', 'Suspended', 'Pending Approval'),
     defaultValue: 'Pending Approval'
   },
+  maxActiveAds: {
+    type: DataTypes.INTEGER,
+    allowNull: false,
+    defaultValue: 3,
+    validate: {
+      min: 1,
+      max: 5
+    },
+    comment: 'Maximum number of live Used Console Ads allowed for this vendor (1 to 5)'
+  },
   allowedFeatures: {
     type: DataTypes.JSONB,
     allowNull: true,

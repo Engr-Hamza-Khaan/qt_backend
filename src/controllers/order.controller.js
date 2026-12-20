@@ -145,44 +145,64 @@ const assignSupplier = async (req, res, next) => {
   const transaction = await sequelize.transaction();
   try {
     const { orderId, itemId } = req.params;
-    const { vendorId } = req.body; // The selected supplier/vendor ID
+    const rawVendorId = req.body?.vendorId;
+    const isInHouse = !rawVendorId || rawVendorId === 'quickturn' || rawVendorId === 'in-house';
 
-    const order = await Order.findByPk(orderId);
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-
-    const orderItem = await OrderItem.findOne({
-      where: { id: itemId, orderId }
-    });
-    if (!orderItem) return res.status(404).json({ success: false, message: 'Order line item not found' });
-
-    if (orderItem.fulfillmentStatus !== 'Unassigned') {
-      return res.status(400).json({ success: false, message: 'Supplier is already assigned to this item' });
+    const order = await Order.findByPk(orderId, { transaction });
+    if (!order) {
+      await transaction.rollback();
+      return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    // Verify vendor profile
-    const vendor = await VendorProfile.findByPk(vendorId);
-    if (!vendor || vendor.status !== 'Active') {
-      return res.status(400).json({ success: false, message: 'Selected vendor is not active or not found' });
+    const orderItem = await OrderItem.findOne({
+      where: { id: itemId, orderId },
+      transaction
+    });
+    if (!orderItem) {
+      await transaction.rollback();
+      return res.status(404).json({ success: false, message: 'Order line item not found' });
+    }
+
+    if (orderItem.fulfillmentStatus !== 'Unassigned') {
+      await transaction.rollback();
+      return res.status(400).json({ success: false, message: 'Fulfillment is already assigned to this item' });
     }
 
     // Find the variation to check stock and cost price
     const variation = await ProductVariation.findByPk(orderItem.variationId, { transaction });
-    if (!variation) return res.status(404).json({ success: false, message: 'Product variation not found' });
+    if (!variation) {
+      await transaction.rollback();
+      return res.status(404).json({ success: false, message: 'Product variation not found' });
+    }
 
-    // Check VendorStock for this supplier if recorded
-    const vendorStock = await VendorStock.findOne({
-      where: { vendorId: vendor.id, variationId: variation.id },
-      transaction
-    });
+    let vendor = null;
+    let vendorStock = null;
 
-    if (vendorStock && vendorStock.quantity < orderItem.quantity) {
-      return res.status(400).json({
-        success: false,
-        message: `Supplier ${vendor.companyName} only has ${vendorStock.quantity} unit(s) of SKU ${variation.sku}. Requested: ${orderItem.quantity}`
+    if (!isInHouse) {
+      // Verify vendor profile
+      vendor = await VendorProfile.findByPk(rawVendorId, { transaction });
+      if (!vendor || vendor.status !== 'Active') {
+        await transaction.rollback();
+        return res.status(400).json({ success: false, message: 'Selected vendor is not active or not found' });
+      }
+
+      // Check VendorStock for this supplier if recorded
+      vendorStock = await VendorStock.findOne({
+        where: { vendorId: vendor.id, variationId: variation.id },
+        transaction
       });
+
+      if (vendorStock && vendorStock.quantity < orderItem.quantity) {
+        await transaction.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Supplier ${vendor.companyName} only has ${vendorStock.quantity} unit(s) of SKU ${variation.sku}. Requested: ${orderItem.quantity}`
+        });
+      }
     }
 
     if (variation.stockQuantity < orderItem.quantity) {
+      await transaction.rollback();
       return res.status(400).json({
         success: false,
         message: `Insufficient stock for SKU ${variation.sku}. Available: ${variation.stockQuantity}, Requested: ${orderItem.quantity}`
@@ -206,38 +226,40 @@ const assignSupplier = async (req, res, next) => {
       quantityChanged: -orderItem.quantity,
       previousStock: prevStock,
       newStock: newStock,
-      type: 'Supplier Allocation',
-      notes: `Fulfillment allocation for Order ${order.orderNumber}`,
+      type: vendor ? 'Supplier Allocation' : 'Sale',
+      notes: vendor
+        ? `Fulfillment allocation for Order ${order.orderNumber} (${vendor.companyName})`
+        : `In-house QuickTurn fulfillment for Order ${order.orderNumber}`,
       userId: req.user.id,
-      vendorId: vendor.id
+      vendorId: vendor ? vendor.id : null
     }, { transaction });
 
-    // 3. Update order item with vendor details & cost price (vendor earnings)
+    // 3. Update order item with vendor details (or null for QuickTurn) & cost price
     const effectiveCostPrice = vendorStock?.vendorEarnings
       ? parseFloat(vendorStock.vendorEarnings)
       : parseFloat(variation.costPrice || 0);
 
-    orderItem.vendorId = vendor.id;
+    orderItem.vendorId = vendor ? vendor.id : null;
     orderItem.costPrice = effectiveCostPrice;
     orderItem.fulfillmentStatus = 'Assigned';
     await orderItem.save({ transaction });
 
-    // 4. Update vendor profile ledger balances
-    // earnings = quantity * cost price
-    const earnings = orderItem.quantity * effectiveCostPrice;
-    const newBalance = parseFloat(vendor.balance) + earnings;
-    vendor.balance = newBalance;
-    await vendor.save({ transaction });
+    // 4 & 5. Update vendor profile ledger balances only when a supplier is assigned
+    if (vendor) {
+      const earnings = orderItem.quantity * effectiveCostPrice;
+      const newBalance = (parseFloat(vendor.balance) || 0) + earnings;
+      vendor.balance = newBalance;
+      await vendor.save({ transaction });
 
-    // 5. Create supplier ledger record (Credit)
-    await SupplierLedger.create({
-      vendorId: vendor.id,
-      type: 'Sale Credit',
-      amount: earnings,
-      balanceAfter: newBalance,
-      referenceId: order.id,
-      notes: `Earnings from Order ${order.orderNumber} for variation SKU: ${variation.sku}`
-    }, { transaction });
+      await SupplierLedger.create({
+        vendorId: vendor.id,
+        type: 'Sale Credit',
+        amount: earnings,
+        balanceAfter: newBalance,
+        referenceId: order.id,
+        notes: `Earnings from Order ${order.orderNumber} for variation SKU: ${variation.sku}`
+      }, { transaction });
+    }
 
     // 6. Check if all items in this order are now assigned
     const unassignedCount = await OrderItem.count({
@@ -246,7 +268,7 @@ const assignSupplier = async (req, res, next) => {
     });
 
     if (unassignedCount === 0) {
-      order.orderStatus = 'Supplier Assigned';
+      order.orderStatus = vendor ? 'Supplier Assigned' : 'Processing';
       await order.save({ transaction });
     } else if (order.orderStatus === 'Pending') {
       order.orderStatus = 'Processing';
@@ -254,7 +276,13 @@ const assignSupplier = async (req, res, next) => {
     }
 
     await transaction.commit();
-    res.json({ success: true, message: 'Supplier assigned and inventory allocated successfully' });
+    res.json({
+      success: true,
+      message: vendor
+        ? `Supplier ${vendor.companyName} assigned and inventory allocated successfully`
+        : 'Assigned to QuickTurn (in-house fulfillment) successfully',
+      data: orderItem
+    });
   } catch (error) {
     await transaction.rollback();
     next(error);
@@ -306,40 +334,60 @@ const getOrders = async (req, res, next) => {
     const queryLimit = parseInt(limit);
     const queryOffset = (parseInt(page) - 1) * queryLimit;
 
+    const isVendorRole = req.user.role === 'Vendor';
+    const orderIncludes = [
+      {
+        model: OrderItem,
+        as: 'items',
+        where: Object.keys(itemWhere).length > 0 ? itemWhere : undefined,
+        required: Object.keys(itemWhere).length > 0, // Force inner join if filtering by vendor
+        include: [
+          {
+            model: ProductVariation,
+            as: 'variation',
+            include: [{ model: Product, as: 'product' }]
+          }
+        ]
+      }
+    ];
+
+    // Never expose customer details to Vendors
+    if (!isVendorRole) {
+      orderIncludes.push({
+        model: User,
+        as: 'customer',
+        attributes: ['id', 'name', 'email', 'phoneNumber']
+      });
+    }
+
     const { count, rows } = await Order.findAndCountAll({
       where,
       order: [['createdAt', 'DESC']],
       limit: queryLimit,
       offset: queryOffset,
       distinct: true, // ensures correct count when including relations
-      include: [
-        {
-          model: OrderItem,
-          as: 'items',
-          where: Object.keys(itemWhere).length > 0 ? itemWhere : undefined,
-          required: Object.keys(itemWhere).length > 0, // Force inner join if filtering by vendor
-          include: [
-            {
-              model: ProductVariation,
-              as: 'variation',
-              include: [{ model: Product, as: 'product' }]
-            }
-          ]
-        },
-        {
-          model: User,
-          as: 'customer',
-          attributes: ['id', 'name', 'email', 'phoneNumber']
-        }
-      ]
+      include: orderIncludes
     });
+
+    const sanitizedRows = isVendorRole
+      ? rows.map((order) => {
+          const plain = order.toJSON ? order.toJSON() : { ...order };
+          delete plain.customer;
+          delete plain.customerId;
+          delete plain.shippingAddress;
+          delete plain.billingAddress;
+          delete plain.customerNotes;
+          delete plain.paymentProofUrl;
+          return plain;
+        })
+      : rows;
 
     res.json({
       success: true,
       count,
       totalPages: Math.ceil(count / queryLimit),
       currentPage: parseInt(page),
-      data: rows
+      data: sanitizedRows
     });
   } catch (error) {
     next(error);
@@ -385,12 +433,20 @@ const getOrderById = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Not authorized to view this order' });
     }
 
-    // Security check: Vendors only see items assigned to them
+    // Security check: Vendors only see items assigned to them, with zero customer PII
     if (req.user.role === 'Vendor') {
-      order.items = order.items.filter(item => item.vendorId === req.user.vendorProfile.id);
-      if (order.items.length === 0) {
+      const plain = order.toJSON ? order.toJSON() : { ...order };
+      plain.items = (plain.items || []).filter(item => item.vendorId === req.user.vendorProfile.id);
+      if (plain.items.length === 0) {
         return res.status(403).json({ success: false, message: 'No items in this order are assigned to you' });
       }
+      delete plain.customer;
+      delete plain.customerId;
+      delete plain.shippingAddress;
+      delete plain.billingAddress;
+      delete plain.customerNotes;
+      delete plain.paymentProofUrl;
+      return res.json({ success: true, data: plain });
     }
 
     res.json({ success: true, data: order });

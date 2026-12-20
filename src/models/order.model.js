@@ -64,6 +64,11 @@ const Order = sequelize.define('Order', {
     allowNull: true,
     defaultValue: 'Credit Card'
   },
+  paymentProofUrl: {
+    type: DataTypes.TEXT,
+    allowNull: true,
+    comment: 'Uploaded bank transfer receipt/screenshot URL'
+  },
   orderNotes: {
     type: DataTypes.TEXT,
     allowNull: true,

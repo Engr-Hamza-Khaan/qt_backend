@@ -156,10 +156,11 @@ const createSellRequest = async (req, res, next) => {
     const customerEmail = rawCustomerEmail || email;
     const customerPhone = rawCustomerPhone || phone;
 
+    const isTradeIn = listingType !== 'Used Console Ad';
     const finalProductName = productName || title || `${brand || ''} ${platform || ''} ${variant || ''}`.trim() || 'Used Console';
     const now = new Date();
-    // 30 days active duration for ad listings
-    const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    // 30 days active duration applies only to Used Console Ad listings (not Trade-In requests)
+    const expiresAt = isTradeIn ? null : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
 
     const request = await SellRequest.create({
       customerName,
@@ -167,7 +168,7 @@ const createSellRequest = async (req, res, next) => {
       customerPhone,
       city: city || null,
       preferredContact: preferredContact || 'WhatsApp',
-      listingType: listingType || 'Used Console Ad',
+      listingType: isTradeIn ? 'General Trade-In' : 'Used Console Ad',
       productName: finalProductName,
       platform: platform || 'PS5',
       brand: brand || 'Sony',
@@ -193,11 +194,15 @@ const createSellRequest = async (req, res, next) => {
     });
 
     const plain = request.toJSON ? request.toJSON() : request;
-    const daysRemaining = Math.max(0, Math.ceil((new Date(expiresAt) - now) / (1000 * 60 * 60 * 24)));
+    const daysRemaining = expiresAt
+      ? Math.max(0, Math.ceil((new Date(expiresAt) - now) / (1000 * 60 * 60 * 24)))
+      : null;
 
     res.status(201).json({
       success: true,
-      message: 'Your used console ad has been submitted and is pending admin approval.',
+      message: isTradeIn
+        ? 'Your trade-in request has been submitted. QuickTurn will contact you shortly.'
+        : 'Your used console ad has been submitted and is pending admin approval.',
       data: {
         ...plain,
         daysRemaining,
@@ -286,6 +291,7 @@ const getPublicUsedConsoleAds = async (req, res, next) => {
 
     const { platform, brand, search } = req.query;
     const where = {
+      listingType: 'Used Console Ad',
       status: 'Approved',
       adStatus: 'Active',
       expiresAt: { [Op.gt]: now }
@@ -346,6 +352,7 @@ const getPublicUsedConsoleAdById = async (req, res, next) => {
     const ad = await SellRequest.findOne({
       where: {
         id,
+        listingType: 'Used Console Ad',
         status: 'Approved',
         adStatus: 'Active',
         expiresAt: { [Op.gt]: now }
